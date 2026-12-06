@@ -10,6 +10,9 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
+#include <time.h>
+#include <sys/time.h>
+#include "esp_netif_sntp.h"
 
 #define GPIO_OUTPUT_IO_10   CONFIG_SWITCH_PIN
 #define GPIO_OUTPUT_PIN_SEL (1ULL << GPIO_OUTPUT_IO_10)
@@ -39,12 +42,17 @@ static void configure_gpio(void)
     gpio_config(&io_conf);
 }
 
+static bool s_wifi_stopping = false;
+
 static void event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_wifi_stopping) {
+            return; // Deliberate wifi stoppage do not try again
+        }
         if (s_retry_num < CONFIG_ESP_MAXIMUM_RETRY) {
             esp_wifi_connect();
             s_retry_num++;
@@ -127,25 +135,78 @@ void wifi_init_sta(void)
     }
 }
 
+static void wifi_deinit_sta(void)
+{
+    s_wifi_stopping = true;
+    esp_wifi_stop();
+    esp_wifi_deinit();
+}
+
+static void sync_time_from_ntp(void)
+{
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
+
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_netif_sntp_init(&config);
+
+    if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000)) != ESP_OK) {
+        ESP_LOGE(TAG, "Couldn't sync time fron the sntp server.");
+    } else {
+        time_t now;
+        struct tm timeinfo;
+        char strftime_buf[64];
+
+        time(&now);
+        localtime_r(&now, &timeinfo);
+        strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+        ESP_LOGI(TAG, "Current time SNTP: %s", strftime_buf);
+    }
+
+    esp_netif_sntp_deinit();
+}
+
+#define SCHEDULE_ON_HOUR   16
+#define SCHEDULE_ON_MIN    0
+#define SCHEDULE_OFF_HOUR  23
+#define SCHEDULE_OFF_MIN   0
+
+typedef struct {
+    bool should_be_on;
+    uint64_t sleep_seconds;
+} schedule_result_t;
+
+static schedule_result_t evaluate_schedule(time_t now)
+{
+    struct tm t;
+    localtime_r(&now, &t);
+
+    int now_sec = t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+    int on_sec  = SCHEDULE_ON_HOUR * 3600 + SCHEDULE_ON_MIN * 60;
+    int off_sec = SCHEDULE_OFF_HOUR * 3600 + SCHEDULE_OFF_MIN * 60;
+
+    bool is_on;
+    if (on_sec < off_sec) {
+        is_on = (now_sec >= on_sec && now_sec < off_sec);
+    } else {
+        is_on = (now_sec >= on_sec || now_sec < off_sec);
+    }
+
+    int target_sec = is_on ? off_sec : on_sec;
+    int diff_sec = target_sec - now_sec;
+    if (diff_sec <= 0) {
+        diff_sec += 24 * 3600; 
+    }
+
+    schedule_result_t res = {
+        .should_be_on  = is_on,
+        .sleep_seconds = (uint64_t)diff_sec + 2,
+    };
+    return res;
+}
+
 void app_main(void)
 {
-    // uint32_t pin_state = 0;
-
-    // while (1) {
-    //     // Check the time? check form system clock - if time is not set then ask NTP - or if time sync was last done in ove 24h
-    //     // Switch on/off the light depending on the time?
-    //     // Go to sleep for a period based on the time?
-
-    //     esp_deep_sleep(10000000);
-
-
-    //     ESP_LOGI(TAG, "Turning ON/OFF the MOSFET.");
-    //     pin_state = !pin_state; 
-    //     gpio_set_level(GPIO_OUTPUT_IO_10, pin_state);
-    // }
-
-    // WIFI TEST
-
     //Initialize NVS
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -160,6 +221,24 @@ void app_main(void)
         esp_log_level_set("wifi", CONFIG_LOG_MAXIMUM_LEVEL);
     }
 
+    gpio_hold_dis(GPIO_OUTPUT_IO_10);
+    configure_gpio();
+
     ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
     wifi_init_sta();
+    sync_time_from_ntp();
+    wifi_deinit_sta(); 
+
+    time_t now = time(NULL);
+    schedule_result_t sched = evaluate_schedule(now);
+
+    ESP_LOGI(TAG, "State: %s, going to sleep for %llu s",
+             sched.should_be_on ? "ON" : "OFF", sched.sleep_seconds);
+
+    gpio_set_level(GPIO_OUTPUT_IO_10, sched.should_be_on ? 1 : 0);
+    gpio_hold_en(GPIO_OUTPUT_IO_10);
+    gpio_deep_sleep_hold_en(); 
+
+    esp_sleep_enable_timer_wakeup(sched.sleep_seconds * 1000000ULL);
+    esp_deep_sleep_start();
 }
