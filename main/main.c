@@ -16,6 +16,11 @@
 
 #define GPIO_OUTPUT_IO_10   CONFIG_SWITCH_PIN
 #define GPIO_OUTPUT_PIN_SEL (1ULL << GPIO_OUTPUT_IO_10)
+#define GPIO_BUTTON_IO      GPIO_NUM_3
+#define GPIO_BUTTON_PIN_SEL (1ULL << GPIO_BUTTON_IO)
+
+/* Survives deep sleep in RTC memory */ 
+RTC_DATA_ATTR static bool s_light_on = false;
 
 
 /* FreeRTOS event group to signal when we are connected*/
@@ -32,14 +37,28 @@ static const char *TAG = "example";
 
 static void configure_gpio(void)
 {
-    gpio_config_t io_conf = {
+    // MOSFET
+    gpio_config_t out_conf = {
         .pin_bit_mask = GPIO_OUTPUT_PIN_SEL,
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    gpio_config(&io_conf);
+    gpio_config(&out_conf);
+
+    // BUTTON
+    gpio_config_t btn_conf = {
+        .pin_bit_mask = GPIO_BUTTON_PIN_SEL,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&btn_conf);
+
+    // Keep pull-up in deep-sleep mode
+    gpio_sleep_set_pull_mode(GPIO_BUTTON_IO, GPIO_PULLUP_ONLY);
 }
 
 static bool s_wifi_stopping = false;
@@ -207,38 +226,62 @@ static schedule_result_t evaluate_schedule(time_t now)
 
 void app_main(void)
 {
-    //Initialize NVS
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-      ESP_ERROR_CHECK(nvs_flash_erase());
-      ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
+     uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
 
-    if (CONFIG_LOG_MAXIMUM_LEVEL > CONFIG_LOG_DEFAULT_LEVEL) {
-        /* If you only want to open more logs in the wifi module, you need to make the max level greater than the default level,
-         * and call esp_log_level_set() before esp_wifi_init() to improve the log level of the wifi module. */
-        esp_log_level_set("wifi", CONFIG_LOG_MAXIMUM_LEVEL);
-    }
+    // Set the time zone
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
 
     gpio_hold_dis(GPIO_OUTPUT_IO_10);
     configure_gpio();
 
-    ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
-    wifi_init_sta();
-    sync_time_from_ntp();
-    wifi_deinit_sta(); 
+    if (wakeup_causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) { 
+        s_light_on = !s_light_on;
+        ESP_LOGI(TAG, "Button, manual switch: %s", s_light_on ? "ON" : "OFF");
 
-    time_t now = time(NULL);
-    schedule_result_t sched = evaluate_schedule(now);
+        gpio_set_level(GPIO_OUTPUT_IO_10, s_light_on ? 1 : 0);
 
-    ESP_LOGI(TAG, "State: %s, going to sleep for %llu s",
-             sched.should_be_on ? "ON" : "OFF", sched.sleep_seconds);
+        // Debouncing
+        vTaskDelay(pdMS_TO_TICKS(50));
+        while (gpio_get_level(GPIO_BUTTON_IO) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
 
-    gpio_set_level(GPIO_OUTPUT_IO_10, sched.should_be_on ? 1 : 0);
+    } else {
+        // Provision or timer expired
+        esp_err_t ret = nvs_flash_init();
+        if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            ESP_ERROR_CHECK(nvs_flash_erase());
+            ret = nvs_flash_init();
+        }
+        ESP_ERROR_CHECK(ret);
+
+        if (CONFIG_LOG_MAXIMUM_LEVEL > CONFIG_LOG_DEFAULT_LEVEL) {
+            esp_log_level_set("wifi", CONFIG_LOG_MAXIMUM_LEVEL);
+        }
+
+        ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
+        wifi_init_sta();
+        sync_time_from_ntp();
+        wifi_deinit_sta();
+
+        schedule_result_t sched = evaluate_schedule(time(NULL));
+        s_light_on = sched.should_be_on;
+        gpio_set_level(GPIO_OUTPUT_IO_10, s_light_on ? 1 : 0);
+    }
+
+    schedule_result_t next_sched = evaluate_schedule(time(NULL));
+    ESP_LOGI(TAG, "State: %s, sleeping for %llu s", s_light_on ? "ON" : "OFF", next_sched.sleep_seconds);
+
     gpio_hold_en(GPIO_OUTPUT_IO_10);
-    gpio_deep_sleep_hold_en(); 
+    gpio_deep_sleep_hold_en();
 
-    esp_sleep_enable_timer_wakeup(sched.sleep_seconds * 1000000ULL);
+    ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(
+        GPIO_BUTTON_PIN_SEL,
+        ESP_GPIO_WAKEUP_GPIO_LOW
+    ));
+    ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(next_sched.sleep_seconds * 1000000ULL));
+
     esp_deep_sleep_start();
 }
