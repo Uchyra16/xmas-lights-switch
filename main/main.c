@@ -226,7 +226,7 @@ static schedule_result_t evaluate_schedule(time_t now)
 
 void app_main(void)
 {
-     uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
+    uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
 
     // Set the time zone
     setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);

@@ -1,6 +1,7 @@
 #  ESP32-C3 X-mas lights switch
-
 Controller for small battery-powered Christmas lights (3× AA) built on an **ESP32-C3 SuperMini** using **ESP-IDF**. The circuit switches the lights via an N-MOSFET, spends most of its time in **Deep Sleep**, and periodically synchronizes time over NTP.
+
+<img src="docs/images/IMG_0342.JPEG" width="400" alt="ESP32-C3 X-mas lights switch">
 
 ## Features
 * **Time schedule:** Automatically turns the lights on and off at configured hours (default `16:00 – 23:00`, `CET/CEST` timezone).
@@ -19,7 +20,7 @@ Controller for small battery-powered Christmas lights (3× AA) built on an **ESP
 
 ## Circuit Photos
 
-![Assembled circuit with lights](docs/images/assembled.jpg)
+<img src="docs/images/IMG_0340.JPEG" width="500" alt="Assembled circuit with lights">
 
 ## Configuration & Build
 
